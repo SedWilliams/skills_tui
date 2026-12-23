@@ -12,7 +12,7 @@ const [framesFile, outDir] = process.argv.slice(2);
 if (!framesFile || !outDir) throw new Error("Usage: node render.mjs <frames.json> <out-dir>");
 const { stills, demo } = JSON.parse(fs.readFileSync(framesFile, "utf-8"));
 
-// Fonts are OFL-licensed and fetched once into a local cache.
+// The fonts are OFL-licensed. The first run downloads them into a local cache.
 const FONTS = {
   "JetBrainsMono.ttf": "https://github.com/google/fonts/raw/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
   "JetBrainsMono-Italic.ttf": "https://github.com/google/fonts/raw/main/ofl/jetbrainsmono/JetBrainsMono-Italic%5Bwght%5D.ttf",

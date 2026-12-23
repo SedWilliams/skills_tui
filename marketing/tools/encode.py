@@ -1,4 +1,4 @@
-"""Encode rendered demo frames as a GIF (README) and an MP4 (video and blog).
+"""Encode rendered demo frames as a GIF for the README and an MP4 for video.
 
 Usage: python encode.py <render-out-dir> <demo.gif> <demo.mp4> [gif-width]
 Needs: pip install pillow imageio-ffmpeg

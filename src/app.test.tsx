@@ -11,7 +11,7 @@ const TEXT = "---\nname: example\ndescription: A test skill\n---\n\n# Instructio
 const KEY = {
   up: "\u001B[A", down: "\u001B[B", right: "\u001B[C", left: "\u001B[D", enter: "\r", escape: "\u001B", tab: "\t",
   backspace: "\u007F",
-  pageDown: "\u001B[6~", ctrlS: "\u0013",
+  pageDown: "\u001B[6~", ctrlS: "\u0013", ctrlC: "\u0003", ctrlE: "\u0005",
 };
 
 let tmp: string;
@@ -136,7 +136,7 @@ describe("app", () => {
 
     await press("e");
     await waitFor("─ Edit ");
-    await press(KEY.pageDown, "Edited", KEY.ctrlS);
+    await press("G", "A", "Edited", KEY.escape, KEY.ctrlS);
     await waitFor("1 skills found");
     expect(fs.readFileSync(path.join(dir, "SKILL.md"), "utf-8")).toMatch(/Edited$/);
 
@@ -165,32 +165,134 @@ describe("app", () => {
     app.unmount();
   });
 
-  it("creates skills, validates settings, and confirms discarding edits", async () => {
+  it("scrolls through a full Trash window and restores the selected offscreen record", async () => {
+    const store = new Store(config);
+    for (let i = 0; i < 24; i++) store.trash(store.create(TEXT.replace("example", `item-${i}`)));
+    const last = store.trashEntries().at(-1)!;
+    const original = JSON.parse(fs.readFileSync(last, "utf8")).original;
+    const { app, press, waitFor } = start({ columns: 80, rows: 24 });
+    await waitFor("0 skills found");
+    await press("t");
+    await waitFor("24 items");
+    await press(...Array(23).fill("j"));
+    await waitFor(path.basename(original));
+    await press(KEY.enter);
+    await waitFor("23 items");
+    expect(fs.existsSync(path.join(original, "SKILL.md"))).toBe(true);
+    await press("q");
+    await waitFor("1 skills found");
+    app.unmount();
+  });
+
+  it("marks skills and removes them together", async () => {
+    const store = new Store(config);
+    const [alpha, beta, gamma] = ["alpha", "beta", "gamma"].map((name) => store.create(TEXT.replace("example", name)));
+    const copy = path.join(tmp, "packs", "x", "skills", "beta");
+    fs.mkdirSync(copy, { recursive: true });
+    fs.writeFileSync(path.join(copy, "SKILL.md"), TEXT.replace("example", "beta"));
+    config.roots.push(path.join(tmp, "packs"));
+    const { app, frame, press, waitFor } = start();
+    await waitFor("3 skills found");
+
+    // Under a folder filter, a mark lands on the copy in that folder, not the library's beta.
+    await press("["); // packs/x/skills, the last folder
+    await waitFor("Skills · 1 of 3");
+    await press("A");
+    await waitFor("1 marked");
+    await press("x");
+    await waitFor("Move this entire folder");
+    expect(frame()).toContain("Copies in 1 other folders stay.");
+    await press("y");
+    await waitFor("Moved");
+    expect(fs.existsSync(copy)).toBe(false);
+    expect(fs.existsSync(beta)).toBe(true);
+    await press(KEY.escape);
+    await waitFor("Skills · 3");
+
+    // Space marks and moves down. A marks every listed skill, then unmarks them. Esc clears marks.
+    await press(" ");
+    await waitFor("1 marked");
+    await press("A");
+    await waitFor("3 marked");
+    await press("A");
+    await until(() => !frame().includes("marked"), "marks to clear", frame);
+    await press(" ", " ");
+    await waitFor("2 marked");
+    await press(KEY.escape);
+    await until(() => !frame().includes("marked"), "Esc to clear marks", frame);
+
+    // Marks stay while a search hides them, and x removes them all.
+    await press("g", " ", " ", "/", "gamma", KEY.enter);
+    await waitFor("Skills · 1 of 3 · 2 marked");
+    await press("x");
+    await waitFor("Move these 2 skills");
+    expect(frame()).toContain("library/alpha");
+    expect(frame()).toContain("library/beta");
+    await press("y");
+    await waitFor("Moved 2 skills to Trash");
+    expect([alpha, beta, gamma].map((dir) => fs.existsSync(dir))).toEqual([false, false, true]);
+    await waitFor(/Skills · 1 ─/);
+    expect(frame()).not.toContain("marked");
+    await press("t");
+    await waitFor("3 items");
+    app.unmount();
+  });
+
+  it("fits a long removal list in a small terminal and reports failures", async () => {
+    const store = new Store(config);
+    const dirs = Array.from({ length: 30 }, (_, i) => store.create(TEXT.replace("example", `skill-${i + 10}`)));
+    const { app, frame, press, waitFor } = start({ columns: 80, rows: 24 });
+    await waitFor("30 skills found");
+    await press("A", "x");
+    await waitFor("Move these 30 skills");
+    await waitFor(/and \d+ more/);
+    for (const line of frame().split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+    expect(frame().split("\n").length).toBeLessThanOrEqual(24);
+    await press("n");
+    await waitFor("30 marked");
+
+    // A folder that lost its SKILL.md since the scan can't be trashed. The rest still move.
+    fs.renameSync(path.join(dirs[0], "SKILL.md"), path.join(dirs[0], "README.md"));
+    await press("x", "y");
+    await waitFor("Moved 29 of 30 skills to Trash. Refusing to remove");
+    expect(dirs.filter((dir) => fs.existsSync(dir))).toEqual([dirs[0]]);
+    app.unmount();
+  });
+
+  it("creates skills, validates settings, and keeps :q from dropping changes", async () => {
     const { app, frame, press, waitFor } = start({ columns: 100, rows: 40 });
     await waitFor("0 skills found");
     await press("n");
     await waitFor("New skill in");
-    await press(KEY.pageDown, "x");
-    await press(KEY.escape);
-    await waitFor("Discard unsaved changes?");
+    await press("x", ":q", KEY.enter);
+    await waitFor("E37: No write since last change");
+    await press("u", ":q", KEY.enter);
+    await waitFor("0 skills found");
+    expect(fs.existsSync(path.join(config.library, "my-skill"))).toBe(false);
+
+    // :w creates the skill and keeps the editor open. Saving again updates the same skill.
     await press("n");
     await waitFor("New skill in");
-    await press(KEY.backspace, KEY.ctrlS);
+    await press(":w", KEY.enter);
+    await waitFor("written");
+    const file = path.join(config.library, "my-skill", "SKILL.md");
+    expect(fs.existsSync(file)).toBe(true);
+    await press("G", "o", "More.", KEY.escape, ":x", KEY.enter);
     await waitFor("1 skills found");
-    expect(fs.existsSync(path.join(config.library, "my-skill", "SKILL.md"))).toBe(true);
+    expect(fs.readFileSync(file, "utf-8")).toMatch(/More\.$/);
 
     await press("c");
     await waitFor("Settings");
     // Break the JSON: the editor stays open and shows the error.
-    await press("{", KEY.ctrlS);
+    await press("i{", KEY.escape, KEY.ctrlS);
     await waitFor("Invalid JSON");
-    await press("\u001A", KEY.ctrlS); // Ctrl+Z, then save the original text
+    await press("u", KEY.ctrlS); // undo, then save the original text
     await waitFor("1 skills found");
     expect(fs.existsSync(path.join(config.home, "config.json"))).toBe(true);
 
     await press("s");
     await waitFor("Scan folders");
-    await press(KEY.pageDown, tmp, KEY.ctrlS);
+    await press("i", tmp, KEY.escape, ":x", KEY.enter);
     await waitFor("1 skills found");
     expect(Config.load(config.home).roots).toEqual([tmp]);
 
@@ -201,6 +303,41 @@ describe("app", () => {
     await press(KEY.escape);
     await waitFor("Skills · 1");
     expect(frame()).not.toContain("Scan warnings");
+    app.unmount();
+  });
+
+  it("edits with Vim keys and shares registers between editors", async () => {
+    const store = new Store(config);
+    const [alpha, beta] = ["alpha", "beta"].map((name) => store.create(TEXT.replace("example", name)));
+    const { app, frame, press, waitFor } = start();
+    await waitFor("2 skills found");
+
+    // Ctrl+C leaves Insert mode instead of quitting the app.
+    await press("e");
+    await waitFor("─ Edit ");
+    await press("G", "o");
+    await waitFor("-- INSERT --");
+    await press("Shared step", KEY.ctrlC);
+    await until(() => !frame().includes("-- INSERT --"), "Insert mode to end", frame);
+    expect(frame()).toContain("─ Edit ");
+    expect(frame()).toContain("modified");
+
+    // Line numbers count from the cursor line, and Visual mode shows the size of the selection.
+    await press("yy", "vk");
+    await waitFor("-- VISUAL --");
+    expect(frame()).toMatch(/│ 6 {2}---/);
+    expect(frame()).toMatch(/│ 1 {2}Shared step/);
+    expect(frame()).toMatch(/-- VISUAL -- +2 +7,0-1 +All/);
+    await press(KEY.escape, ":x", KEY.enter);
+    await waitFor("2 skills found");
+    expect(fs.readFileSync(path.join(alpha, "SKILL.md"), "utf-8")).toMatch(/\nShared step$/);
+
+    // The line yanked in alpha's editor puts into beta's.
+    await press("j", "e");
+    await waitFor("name: beta");
+    await press("Gp", ":wq", KEY.enter);
+    await waitFor("2 skills found");
+    expect(fs.readFileSync(path.join(beta, "SKILL.md"), "utf-8")).toMatch(/\nShared step$/);
     app.unmount();
   });
 
@@ -229,6 +366,9 @@ describe("app", () => {
     await waitFor("1 skills found");
     for (const line of frame().split("\n")) expect(line.length).toBeLessThanOrEqual(80);
     expect(frame().split("\n").length).toBeLessThanOrEqual(24);
+    // Ctrl with a letter doesn't run the letter's action.
+    await press(KEY.ctrlE);
+    expect(frame()).not.toContain("─ Edit ");
     await press("p", "/definitely/missing", KEY.enter);
     await waitFor("Project directory does not exist");
     app.unmount();

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Drive the built app headlessly against a demo HOME and record its ANSI frames.
-// Usage: node capture.mjs <out.json>   (run `npm run build` first)
+// Usage: node capture.mjs <out.json>, after `npm run build`
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -53,10 +53,7 @@ function render(tree, columns, rows) {
   return { stdin, lastFrame: () => stdout.lastFrame, unmount: instance.unmount };
 }
 
-const KEY = {
-  up: "\u001B[A", down: "\u001B[B", end: "\u001B[F",
-  enter: "\r", escape: "\u001B", space: " ", ctrlS: "\u0013",
-};
+const KEY = { down: "\u001B[B", enter: "\r", escape: "\u001B", space: " " };
 const FOUND = `${SKILL_COUNT} skills found`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -130,9 +127,9 @@ const stills = [
   await still("apply-all", 110, 32, async (s) => {
     await s.select("seo-audit");
     await s.press("a", "A", KEY.enter);
-    await s.waitFor("Pi: applied");
+    await s.waitFor("Pi: already installed in the shared folder");
   }),
-  // With the folder filter on, as in the demo, the two new copies stay out of the list.
+  // The two new installs list as copies of seo-audit, so the count stays the same once the rescan ends.
   await still("installed", 110, 32, async (s) => {
     await s.press("f", ...Array(6).fill(KEY.down), KEY.enter);
     await s.select("seo-audit");
@@ -140,13 +137,13 @@ const stills = [
     await s.waitFor("Claude Code: applied");
     await s.press(KEY.escape);
     await s.waitFor("Installed Codex, Claude Code");
-    await s.waitFor(`${SKILL_COUNT + 2} skills found`);
+    await s.waitFor(FOUND);
   }),
   await still("editor", 110, 32, async (s) => {
     await s.select("seo-audit");
     await s.press("e");
     await s.waitFor("─ Edit ");
-    await s.press(...Array(13).fill(KEY.down), KEY.end, KEY.enter, ..."- Alt text on every image");
+    await s.press("1", "3", "j", "o", ..."- Alt text on every image");
   }),
   await still("trash", 110, 32, async (s) => {
     await s.select("meeting-notes");
@@ -193,17 +190,20 @@ async function demo() {
   await s.waitFor("Installed Codex, Claude Code");
   await sleep(120);
   shot(2200, "Esc  close");
-  await step("e", 1300, "e  edit SKILL.md");
-  for (let i = 0; i < 13; i++) await step(KEY.down, 70, "↓  move");
-  await step(KEY.end, 300, "End");
-  await step(KEY.enter, 300, "Enter  new line");
+  await step("e", 1300, "e  edit SKILL.md in Vim mode");
+  await step(["1", "3"], 500, "13j  down 13 lines");
+  await step("j", 700, "13j  down 13 lines");
+  await step("o", 500, "o  open a line below");
   for (const c of "- Alt text on every image") await step(c, 55, "type");
-  frames[frames.length - 1].ms = 900;
-  await s.press(KEY.ctrlS);
+  frames[frames.length - 1].ms = 700;
+  await step(KEY.escape, 700, "Esc  Normal mode");
+  for (const c of ":wq") await step(c, 160, ":wq  save and close");
+  frames[frames.length - 1].ms = 500;
+  await s.press(KEY.enter);
   await s.waitFor("Alt text on every image");
   await s.waitFor(/skills found/);
   await sleep(120);
-  shot(3200, "Ctrl+S  save, original backed up");
+  shot(3200, ":wq  save, original backed up");
   s.close();
   return { columns: 110, rows: 32, frames };
 }

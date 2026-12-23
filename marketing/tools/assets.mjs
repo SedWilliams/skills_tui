@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Rebuild every marketing asset from the real app. Nothing here is needed to use the app.
-// It exists so the README images can't drift from it: each run builds the app, drives it
-// headlessly in a throwaway home directory, and renders what it drew.
+// Rebuild every marketing asset from the real app. The app doesn't need anything here.
+// This script keeps the README images from drifting away from the app. Each run builds
+// the app, drives it headlessly in a throwaway home directory, and renders what it drew.
 //
 //   npm run assets
 //
 // The README images go to docs/assets. Every other screen, the close-up snippets, and a
 // 1080p demo video stay in marketing/tools/.cache/build.
-// Needs Node 22, Google Chrome (CHROME=/path/to/chrome to override), and Python 3. The
-// first run downloads fonts, Pillow, and ffmpeg into marketing/tools/.cache.
+// Needs Node 22, Google Chrome, and Python 3. Set CHROME=/path/to/chrome to use another
+// Chrome. The first run downloads fonts, Pillow, and ffmpeg into marketing/tools/.cache.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";

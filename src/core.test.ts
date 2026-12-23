@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AGENT_NAMES, Config, Skill, Store, discover, installedNames, isSymlink, metadata, readSkill, skillFile, targetPaths,
 } from "./core.js";
@@ -61,7 +61,8 @@ metadata:
     expect(new Set(found.map((s) => s.name))).toEqual(new Set(["example", "bad"]));
     expect(found.find((s) => s.name === "bad")!.error).toBeTruthy();
     config.roots.push(skipped);
-    expect((await discover(config))[0]).toHaveLength(3);
+    const example = (await discover(config))[0].find((s) => s.name === "example")!;
+    expect(example.copies.map((c) => [c.directory, c.identical])).toEqual([[skipped, false]]);
   });
 
   it("lists a linked folder at its real path and reports progress", async () => {
@@ -69,12 +70,113 @@ metadata:
     const real = path.join(root, "aa-real");
     fs.mkdirSync(path.join(real, "linked"), { recursive: true });
     fs.writeFileSync(path.join(real, "linked", "SKILL.md"), TEXT.replace("example", "linked"));
-    // The scan queue is last in, first out, so a plain walk would reach the skill through the link.
     fs.symlinkSync(real, path.join(root, "zz-link"));
     const seen: number[] = [];
     const [found] = await discover(config, () => false, (skills) => seen.push(skills.length));
     expect(found.map((s) => s.directory)).toEqual([skill.directory, path.join(real, "linked")]);
     expect(seen.at(-1)).toBe(2);
+  });
+
+  it("finds shallow skills before walking a deep unrelated branch", async () => {
+    const root = config.roots[0];
+    const shallow = path.join(root, "shallow");
+    const deep = path.join(root, ...Array(15).fill("nested"), "deep");
+    for (const [dir, name] of [[shallow, "shallow"], [deep, "deep"]]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "SKILL.md"), TEXT.replace("example", name));
+    }
+    const order: string[] = [];
+    await discover(config, () => false, (skills) => {
+      for (const s of skills) if (!order.includes(s.name)) order.push(s.name);
+    });
+    expect(order.indexOf("shallow")).toBeLessThan(order.indexOf("deep"));
+    expect(order).toContain("deep");
+  });
+
+  it("follows links to unvisited folders and resolves links containing a middle parent component", async () => {
+    const root = config.roots[0];
+    const external = path.join(tmp, "external", "holder");
+    fs.mkdirSync(path.join(external, "skill"), { recursive: true });
+    fs.writeFileSync(path.join(external, "skill", "SKILL.md"), TEXT.replace("example", "external"));
+    fs.mkdirSync(path.join(external, "other"), { recursive: true });
+    fs.writeFileSync(path.join(external, "other", "SKILL.md"), TEXT.replace("example", "other-external"));
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(path.join(root, "other"));
+    fs.symlinkSync(path.join(external, "skill"), path.join(root, "redirect"));
+    fs.symlinkSync("redirect/../other", path.join(root, "indirect"));
+    const [found] = await discover(config);
+    expect(found.find((s) => s.name === "external")).toBeDefined();
+    expect(found.find((s) => s.name === "other-external")).toBeDefined();
+  });
+
+  it("avoids stat calls for links to folders already visited in the real tree", async () => {
+    const root = config.roots[0];
+    fs.mkdirSync(path.join(root, "real"), { recursive: true });
+    const link = path.join(root, "link");
+    fs.symlinkSync("real", link);
+    const stat = vi.spyOn(fs.promises, "stat");
+    try {
+      await discover(config);
+      expect(stat.mock.calls.some(([file]) => file === link)).toBe(false);
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
+  it("lists each name once, with the other folders as copies that may differ", async () => {
+    const store = new Store(config);
+    const pi = store.install(skill, config.targets.Pi, "copy");
+    const codex = store.install(skill, config.targets.Codex, "copy");
+    const elsewhere = path.join(config.roots[0], "project", ".claude", "skills", "example");
+    fs.cpSync(skill.directory, elsewhere, { recursive: true });
+    const copies = async () => (await discover(config))[0]
+      .map((s) => [s.directory, s.copies.map((c) => [c.directory, c.identical])]);
+    expect(await copies()).toEqual([[skill.directory, [[codex, true], [pi, true], [elsewhere, true]]]]);
+
+    fs.appendFileSync(path.join(pi, "SKILL.md"), "Edited\n");
+    fs.writeFileSync(path.join(codex, "references", "guide.md"), "Changed");
+    expect(await copies()).toEqual([[skill.directory, [[codex, false], [pi, false], [elsewhere, true]]]]);
+
+    // A valid copy stands in for a broken source.
+    fs.writeFileSync(skillFile(skill), "broken");
+    expect((await copies())[0][0]).toBe(codex);
+  });
+
+  it("detects extra files and unreadable links in duplicate skills", async () => {
+    const copy = new Store(config).install(skill, config.targets.Pi, "copy");
+    const identical = async () => (await discover(config))[0][0].copies[0].identical;
+    expect(await identical()).toBe(true);
+    fs.writeFileSync(path.join(copy, "references", "extra.md"), "Extra");
+    expect(await identical()).toBe(false);
+    fs.rmSync(path.join(copy, "references", "extra.md"));
+    fs.symlinkSync("missing", path.join(copy, "references", "broken"));
+    fs.symlinkSync("missing", path.join(skill.directory, "references", "broken"));
+    expect(await identical()).toBe(false);
+  });
+
+  it("compares batches independently and checks the raw bytes of SKILL.md", async () => {
+    const dirs = Array.from({ length: 6 }, (_, i) => path.join(config.roots[0], `copy-${i}`, "example"));
+    for (const dir of dirs) fs.cpSync(skill.directory, dir, { recursive: true });
+    // Both byte sequences become the replacement character in a UTF-8 string.
+    for (const dir of [skill.directory, ...dirs]) fs.appendFileSync(path.join(dir, "SKILL.md"), Buffer.from([0xff]));
+    fs.writeFileSync(path.join(dirs[0], "SKILL.md"), Buffer.concat([Buffer.from(TEXT), Buffer.from([0xfe])]));
+    fs.writeFileSync(path.join(dirs[2], "references", "guide.md"), "Different");
+    fs.symlinkSync("missing", path.join(dirs[4], "broken"));
+    const [skills] = await discover(config);
+    expect(skills[0].directory).toBe(skill.directory);
+    expect(skills[0].copies.map((copy) => copy.identical)).toEqual([false, true, false, true, false, true]);
+  });
+
+  it("keeps name and path exclusions distinct, including under a linked root", async () => {
+    const root = config.roots[0];
+    const real = path.join(tmp, "real");
+    config.excludes.push("skip", "x/private");
+    for (const [folder, name] of [["x/private", "hidden"], ["y/private", "visible"], ["y/skip", "skipped"]]) {
+      fs.mkdirSync(path.join(real, folder), { recursive: true });
+      fs.writeFileSync(path.join(real, folder, "SKILL.md"), TEXT.replace("example", name));
+    }
+    fs.symlinkSync(real, root);
+    expect((await discover(config))[0].map((s) => s.name)).toEqual(["example", "visible"]);
   });
 
   it("copies supporting files and never overwrites", () => {
@@ -135,7 +237,11 @@ metadata:
     const paths = targetPaths(config, tmp);
     expect(paths.Codex).toBe(path.join(tmp, ".agents/skills"));
     expect(paths.Antigravity).toBe(paths.Codex);
-    expect(paths.Pi).toBe(path.join(tmp, ".pi/skills"));
+    expect(paths.Pi).toBe(paths.Codex);
+    // Pi also reads ~/.pi/agent/skills, so a second copy there would conflict.
+    const defaults = Config.load(path.join(tmp, "fresh")).targets;
+    expect(defaults.Pi).toBe(path.join(os.homedir(), ".agents/skills"));
+    expect(defaults.Pi).toBe(defaults.Codex);
     expect(() => Config.fromText(config.home, "{}")).toThrow();
     expect(() => targetPaths(config, path.join(tmp, "missing"))).toThrow(/does not exist/);
   });

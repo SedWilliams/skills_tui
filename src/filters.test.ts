@@ -2,17 +2,18 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Skill } from "./core.js";
 import {
-  NO_FILTER, countFacets, filterRows, folderTree, passes, skillFacets, stepFolder, type Filter,
+  NO_FILTER, countFacets, filterRows, folderTree, locationIn, passes, skillFacets, stepFolder, type Filter,
 } from "./filters.js";
 
 const skill = (directory: string, extra: Partial<Skill> = {}): Skill => ({
-  directory, name: path.basename(directory), description: "A test skill", text: "", error: "", tags: [], ...extra,
+  directory, name: path.basename(directory), description: "A test skill", text: "", error: "", tags: [], copies: [], ...extra,
 });
 
 // /r/a/skills holds two skills, /r/b splits into two folders, and /r/c leads through single folders.
+// two has a copy that differs in /r/b/x/skills.
 const SKILLS = [
   skill("/r/a/skills/one", { tags: ["writing"] }),
-  skill("/r/a/skills/two"),
+  skill("/r/a/skills/two", { copies: [{ ...skill("/r/b/x/skills/two"), identical: false }] }),
   skill("/r/b/x/skills/one", { error: "Invalid YAML" }),
   skill("/r/b/y/skills/three", { tags: ["git", "writing"] }),
   skill("/r/c/deep/chain/skills/four"),
@@ -36,22 +37,22 @@ describe("filters", () => {
     expect(facets.facts[3].folder).toEqual(["/r/b", "/r/b/y/skills"]);
     let counts = countFacets(facets.facts, NO_FILTER, "");
     expect(Object.fromEntries(counts.folder)).toEqual({
-      "": 5, "/r/a/skills": 2, "/r/b": 2, "/r/b/x/skills": 1, "/r/b/y/skills": 1, "/r/c/deep/chain/skills": 1,
+      "": 5, "/r/a/skills": 2, "/r/b": 3, "/r/b/x/skills": 2, "/r/b/y/skills": 1, "/r/c/deep/chain/skills": 1,
     });
-    expect(Object.fromEntries(counts.status)).toEqual({ "": 5, installed: 1, "not-installed": 4, invalid: 1, duplicate: 2 });
+    expect(Object.fromEntries(counts.status)).toEqual({ "": 5, installed: 1, "not-installed": 4, invalid: 1, differs: 1 });
     expect(Object.fromEntries(counts.tag)).toEqual({ "": 5, writing: 2, git: 1 });
     // A facet's own filter leaves its counts alone and narrows the others.
     counts = countFacets(facets.facts, { ...NO_FILTER, tag: "writing" }, "");
     expect(counts.tag.get("")).toBe(5);
     expect(Object.fromEntries(counts.folder)).toEqual({ "": 2, "/r/a/skills": 1, "/r/b": 1, "/r/b/y/skills": 1 });
-    expect(counts.status.get("duplicate")).toBe(1);
+    expect(counts.status.get("differs")).toBeUndefined();
     expect(countFacets(facets.facts, NO_FILTER, "three").folder.get("")).toBe(1);
   });
 
   it("matches folders by path, so a filter outlives changes to the tree", () => {
     const { facts } = skillFacets(SKILLS, new Set());
     const names = (filter: Filter, query = "") => SKILLS.filter((_, i) => passes(facts[i], filter, query)).map((s) => s.name);
-    expect(names({ ...NO_FILTER, folder: "/r/b" })).toEqual(["one", "three"]);
+    expect(names({ ...NO_FILTER, folder: "/r/b" })).toEqual(["two", "one", "three"]);
     expect(names({ ...NO_FILTER, folder: "/r/c/deep" })).toEqual(["four"]);
     expect(names({ ...NO_FILTER, folder: "/r/a/sk" })).toEqual([]);
     expect(names({ ...NO_FILTER, status: "invalid" })).toEqual(["one"]);
@@ -63,7 +64,7 @@ describe("filters", () => {
     const labels = (filter: Filter, expanded: string[] = []) =>
       filterRows(facets, countFacets(facets.facts, filter, ""), filter, new Set(expanded)).map((r) => r.label);
     expect(labels(NO_FILTER)).toEqual(["Folders", "All folders", "/r/a/skills", "/r/b", "/r/c/deep/chain/skills",
-      "Status", "Any status", "Not installed", "Installed", "Invalid", "Duplicate name", "Tags", "All tags", "git", "writing"]);
+      "Status", "Any status", "Not installed", "Installed", "Invalid", "Copies differ", "Tags", "All tags", "git", "writing"]);
     const invalid = { ...NO_FILTER, status: "invalid" };
     expect(labels(invalid, ["/r/b"]).slice(0, 5)).toEqual(["Folders", "All folders", "/r/b", "x/skills", "Status"]);
     expect(labels({ ...invalid, folder: "/r/b/y/skills" }, ["/r/b"]).slice(2, 5)).toEqual(["/r/b", "x/skills", "y/skills"]);
@@ -86,5 +87,14 @@ describe("filters", () => {
     const writing = countFacets(facets.facts, { ...NO_FILTER, tag: "writing" }, "");
     expect(step("/r/b/y/skills", -1, writing)).toBe("/r/a/skills");
     expect(step("/r/b", 1, writing)).toBe("/r/b");
+  });
+
+  it("picks the skill's folder inside the folder filter", () => {
+    const two = SKILLS[1];
+    expect(locationIn(two, "")).toBe("/r/a/skills/two");
+    expect(locationIn(two, "/r/a")).toBe("/r/a/skills/two");
+    expect(locationIn(two, "/r/b/x/skills")).toBe("/r/b/x/skills/two");
+    // A folder holding both picks the skill's own folder, so one removal never takes every copy.
+    expect(locationIn(two, "/r")).toBe("/r/a/skills/two");
   });
 });

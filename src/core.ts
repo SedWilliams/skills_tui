@@ -4,13 +4,15 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { load as loadYaml } from "js-yaml";
+import { Listings } from "./listings.js";
 
 export const AGENTS: Record<string, readonly [userWide: string, projectLocal: string]> = {
   Codex: [".agents/skills", ".agents/skills"],
   "Claude Code": [".claude/skills", ".claude/skills"],
   Antigravity: [".gemini/config/skills", ".agents/skills"],
-  Pi: [".pi/agent/skills", ".pi/skills"],
+  Pi: [".agents/skills", ".agents/skills"],
 };
 export const AGENT_NAMES = Object.keys(AGENTS);
 export const DEFAULT_EXCLUDES = [
@@ -19,12 +21,14 @@ export const DEFAULT_EXCLUDES = [
 ];
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+export const isSkillName = (value: string) => value.length <= 64 && NAME.test(value);
+
 export function absolute(value: string): string {
   const expanded = value === "~" || value.startsWith("~/") ? os.homedir() + value.slice(1) : value;
   return path.resolve(expanded);
 }
 
-/** Like Python's Path.resolve(): follows existing links but tolerates missing parts. */
+/** Resolve links in the part of `p` that exists, and keep the missing rest as written. */
 export function resolveLoose(p: string): string {
   const full = path.resolve(p);
   try {
@@ -156,11 +160,22 @@ export interface Skill {
   error: string;
   /** Frontmatter type, category, and tags: lowercase, hyphenated, and sorted. */
   tags: string[];
+  /** Other folders with a skill of this name, such as installs for other agents. Empty on a copy itself. */
+  copies: Copy[];
 }
+
+/** Another folder's skill with the same name. `identical` means it holds the same files with the same contents. */
+export type Copy = Skill & { identical: boolean };
 
 export const skillFile = (skill: Skill) => path.join(skill.directory, "SKILL.md");
 
-export function metadata(text: string): Record<string, unknown> & { name: string; description: string } {
+/** A copy is an independent snapshot. A link is a directory symlink that shares later edits. */
+export type InstallMode = "copy" | "link";
+
+/** SKILL.md frontmatter, with the two fields every skill needs. */
+type Frontmatter = Record<string, unknown> & { name: string; description: string };
+
+export function metadata(text: string): Frontmatter {
   const lines = text.split(/\r?\n/);
   if (text === "" || lines[0].trim() !== "---") {
     throw new Error("SKILL.md needs YAML frontmatter starting with ---");
@@ -177,13 +192,13 @@ export function metadata(text: string): Record<string, unknown> & { name: string
     throw new Error("Frontmatter must be a YAML mapping");
   }
   const { name, description } = data as Record<string, unknown>;
-  if (typeof name !== "string" || name.length > 64 || !NAME.test(name)) {
+  if (typeof name !== "string" || !isSkillName(name)) {
     throw new Error("name must be 1-64 lowercase letters, numbers, and single hyphens");
   }
   if (typeof description !== "string" || !description.trim() || description.length > 1024) {
     throw new Error("description must be nonempty text, at most 1024 characters");
   }
-  return data as Record<string, unknown> & { name: string; description: string };
+  return data as Frontmatter;
 }
 
 function parseSkill(directory: string, read: () => string): Skill {
@@ -198,10 +213,10 @@ function parseSkill(directory: string, read: () => string): Skill {
       .filter((value): value is string => typeof value === "string")
       .map((value) => value.trim().toLowerCase().replace(/[\s_]+/g, "-"));
     return { directory, name: data.name, description: data.description, text, error: "",
-      tags: [...new Set(tags.filter(Boolean))].sort() };
+      tags: [...new Set(tags.filter(Boolean))].sort(), copies: [] };
   } catch (exc) {
     return { directory, name: path.basename(directory), description: "Invalid skill", text,
-      error: (exc as Error).message, tags: [] };
+      error: (exc as Error).message, tags: [], copies: [] };
   }
 }
 
@@ -209,10 +224,13 @@ export function readSkill(directory: string): Skill {
   return parseSkill(directory, () => fs.readFileSync(path.join(directory, "SKILL.md"), "utf-8"));
 }
 
+// Callback-based readFile has lower overhead for many small files on Node 22.
+const readFile = promisify(fs.readFile);
+
 async function readSkillAsync(directory: string): Promise<Skill> {
   let text: string;
   try {
-    text = await fsp.readFile(path.join(directory, "SKILL.md"), "utf-8");
+    text = await readFile(path.join(directory, "SKILL.md"), "utf-8");
   } catch (exc) {
     return parseSkill(directory, () => { throw exc; });
   }
@@ -227,76 +245,245 @@ export const byNameThenPath = (a: Skill, b: Skill) => {
 
 /** Directories read at once. Sequential awaits leave the disk and thread pool mostly idle. */
 const SCAN_CONCURRENCY = 32;
+/** How long a scan checks known folders, in milliseconds, before it lets the app handle keys and draw. */
+const SCAN_SLICE = 6;
+/** Save the listings after a scan that read this many folders. Reading fewer takes less time than saving. */
+const SAVE_AFTER = 2000;
+
+/** Receives the skills found so far, unsorted, as a scan goes. `known` marks the list that the last scan saved. */
+type Progress = (skills: Skill[], known?: boolean) => void;
+
+/** Find every directory containing SKILL.md under the configured roots. */
+export async function discover(
+  config: Config, cancelled: () => boolean = () => false, progress?: Progress,
+): Promise<[Skill[], string[]]> {
+  const [groups, errors] = await scanGroups(config, cancelled, progress);
+  return [await compareGroups(groups, cancelled), errors];
+}
+
+type SkillGroup = [primary: Skill, copies: Skill[]];
+
+const childPath = (directory: string, name: string) => (directory.endsWith("/") ? directory : directory + "/") + name;
 
 /**
- * Find every directory containing SKILL.md under the configured roots.
- * `progress` receives the skills found so far, unsorted, as the scan goes.
+ * The path a link in the folder `real` points to, if that follows from the text alone. A target with .. after a
+ * folder name depends on whether that folder is a link itself, so it has none.
  */
-export async function discover(
-  config: Config, cancelled: () => boolean = () => false, progress?: (skills: Skill[]) => void,
-): Promise<[Skill[], string[]]> {
+function plainTarget(real: string, target: string): string | undefined {
+  let up = 0;
+  while (target.startsWith("../", up)) {
+    up += 3;
+    real = path.dirname(real);
+  }
+  const rest = target.slice(up);
+  return rest && !rest.startsWith("/") && !rest.includes("..") ? childPath(real, rest) : undefined;
+}
+
+/** Commands can narrow the results by name or path before comparing supporting files. */
+export async function scanGroups(
+  config: Config, cancelled: () => boolean = () => false, progress?: Progress, saveAfter = SAVE_AFTER,
+): Promise<[SkillGroup[], string[]]> {
   const skills: Skill[] = [];
   const errors: string[] = [];
   const visited = new Set<string>();
+  const excludedNames = new Set(config.excludes);
+  const suffixes = config.excludes.filter((rule) => rule.includes("/")).map((rule) => "/" + rule);
   const trash = resolveLoose(path.join(config.home, "trash"));
   const backups = resolveLoose(path.join(config.home, "backups"));
   const fail = (directory: string, exc: unknown) => {
     if (errors.length < 100) errors.push(`${directory}: ${(exc as Error).message}`);
   };
 
-  // `real` is the resolved path. A plain subdirectory's real path is its parent's real path
-  // plus its name, so only roots and symlinks need a realpath call to detect cycles.
-  type Item = { directory: string; real: string };
-  const visit = async ({ directory, real }: Item, queue: Item[], links: Item[]) => {
-    if (visited.has(real) || real === trash || real === backups) return;
+  // Listings hold no excluded folders, so they are only good for the same exclusions. Only the home directory's
+  // file system is trusted to report changes. Network and FAT drives may not.
+  const cacheFile = path.join(config.home, "scan-cache");
+  const roots = config.scanRoots();
+  const device = fs.statSync(os.homedir(), { throwIfNoEntry: false })?.dev ?? -1;
+  const known = Listings.load(cacheFile, config.excludes, roots);
+  const found = new Listings();
+  let reads = 0;
+
+  /** `real` is the resolved path, `folder` its number in `found`, and `before` its number in `known` or -1. */
+  type Folder = { directory: string; real: string; folder: number; before: number };
+  /** `real` is the resolved path of the folder that holds the link. `index` is the link's number in `found`. */
+  type Link = { directory: string; real: string; index: number };
+
+  /** Mark a folder as visited. False if it already was, or if the scan leaves it out. */
+  const claim = (real: string) => {
+    if (visited.has(real) || real === trash || real === backups) return false;
     visited.add(real);
+    return true;
+  };
+
+  /** Skills to show while the scan runs: the ones it found, and the ones from the last scan that still exist. */
+  const early = new Map<string, Skill>();
+  const shown: Skill[] = [];
+  const addSkill = async (directory: string) => {
+    let skill = early.get(directory);
+    if (!skill) {
+      skill = await readSkillAsync(directory);
+      shown.push(skill);
+      progress?.(shown);
+    }
+    skills.push(skill);
+    found.skillFolders.push(directory);
+  };
+
+  const read = async ({ directory, real, folder, before }: Folder, queue: Folder[], links: Link[]) => {
+    const readAt = Date.now();
+    reads++;
     const entries = await fsp.readdir(directory, { withFileTypes: true });
     const marker = entries.find((e) => e.name === "SKILL.md");
     if (marker && (marker.isFile() || (marker.isSymbolicLink() && isFile(path.join(directory, marker.name))))) {
-      skills.push(await readSkillAsync(directory));
+      found.skills[folder] = 1;
+      // What a linked SKILL.md points to can go away without a change to this folder.
+      if (marker.isFile()) found.settle(folder, directory, device, readAt);
       // Assets and references are part of this skill, not scan roots.
-      return;
+      return addSkill(directory);
     }
+    const earlier = known.subfolders(before);
+    found.firstFolder[folder] = found.names.length;
+    found.firstLink[folder] = found.linkNames.length;
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      const child = path.join(directory, entry.name);
-      if (config.excludes.some((rule) => entry.name === rule || child.endsWith("/" + rule))) continue;
+      if (excludedNames.has(entry.name)) continue;
+      const child = childPath(directory, entry.name);
+      if (suffixes.some((suffix) => child.endsWith(suffix))) continue;
       if (entry.isDirectory()) {
-        queue.push({ directory: child, real: path.join(real, entry.name) });
-        continue;
-      }
-      try {
-        if (!(await fsp.stat(child)).isDirectory()) continue;
-        links.push({ directory: child, real: await fsp.realpath(child) });
-      } catch {
-        // Broken links are not directories.
+        // A plain subdirectory's real path is its parent's real path plus its name, so only roots and symlinks
+        // need a realpath call to detect cycles.
+        queue.push({ directory: child, real: real === directory ? child : childPath(real, entry.name),
+          folder: found.add(entry.name), before: earlier.get(entry.name) ?? -1 });
+      } else {
+        links.push({ directory: child, real, index: found.addLink(entry.name, "", 0) });
       }
     }
+    found.folderCount[folder] = found.names.length - found.firstFolder[folder];
+    found.linkCount[folder] = found.linkNames.length - found.firstLink[folder];
+    if (!marker) found.settle(folder, directory, device, readAt);
   };
+
+  /** Use the listing from an earlier scan. Returns false if the folder has to be read. */
+  const reuse = ({ directory, real, folder, before }: Folder, queue: Folder[], links: Link[]) => {
+    if (!known.current(before, directory, device)) return false;
+    found.times[folder] = known.times[before];
+    found.skills[folder] = known.skills[before];
+    found.firstFolder[folder] = found.names.length;
+    found.folderCount[folder] = known.folderCount[before];
+    found.firstLink[folder] = found.linkNames.length;
+    found.linkCount[folder] = known.linkCount[before];
+    const folders = known.firstFolder[before];
+    for (let i = folders; i < folders + known.folderCount[before]; i++) {
+      const name = known.names[i];
+      const child = childPath(directory, name);
+      queue.push({ directory: child, real: real === directory ? child : childPath(real, name), folder: found.add(name), before: i });
+    }
+    const first = known.firstLink[before];
+    for (let i = first; i < first + known.linkCount[before]; i++) {
+      const name = known.linkNames[i];
+      const index = found.addLink(name, known.linkTargets[i], known.linkSeen[i]);
+      if (!known.linkSeen[i]) links.push({ directory: childPath(directory, name), real, index });
+    }
+    return true;
+  };
+
+  /** Whether a link leads to a folder the scan has visited, going by a target that is known already. */
+  const seen = ({ real, index }: Link) => {
+    const target = found.linkTargets[index] && plainTarget(real, found.linkTargets[index]);
+    if (!target || !visited.has(target)) return false;
+    found.linkSeen[index] = 1;
+    return true;
+  };
+
+  const followLink = async (link: Link, queue: Folder[]) => {
+    const { directory } = link;
+    let real: string;
+    try {
+      if (!found.linkTargets[link.index]) {
+        found.linkTargets[link.index] = await fsp.readlink(directory);
+        // The regular tree is complete, so a link into it needs no further calls.
+        if (seen(link)) return;
+      }
+      if (!(await fsp.stat(directory)).isDirectory()) return;
+      real = await fsp.realpath(directory);
+    } catch {
+      return; // Broken links are not directories.
+    }
+    queue.push(walk(directory, real));
+  };
+
+  /** The first folder of a walk. */
+  const walk = (directory: string, real: string): Folder => {
+    const folder = found.add("");
+    found.starts.set(directory, { real, folder });
+    return { directory, real, folder, before: known.start(directory, real) };
+  };
+
+  // Show the skills from the last scan first. The walk below decides which of them stay.
+  if (progress && known.skillFolders.length) {
+    let next = 0;
+    await Promise.all(Array.from({ length: SCAN_CONCURRENCY }, async () => {
+      while (next < known.skillFolders.length && !cancelled()) {
+        const directory = known.skillFolders[next++];
+        const skill = await readSkillAsync(directory);
+        if (!skill.text) continue; // Gone, moved, or empty.
+        early.set(directory, skill);
+        shown.push(skill);
+      }
+    }));
+    progress(shown, true);
+  }
 
   // Roots run one after another so the library and agent targets claim their skills
   // before a broader root such as the home directory reaches the same folders.
-  for (let root of config.scanRoots()) {
+  for (let root of roots) {
     if (cancelled()) break;
     try {
       if (isFile(root)) root = path.dirname(root);
-      const queue: Item[] = [{ directory: root, real: await fsp.realpath(root) }];
+      const queue: Folder[] = [walk(root, await fsp.realpath(root))];
       // Linked directories wait until the regular tree is done, so a folder reachable both
       // directly and through a link is listed at its real location.
-      const links: Item[] = [];
+      let links: Link[] = [];
+      let following: Link[] = [];
       let active = 0;
+      let next = 0;
+      let nextLink = 0;
       await new Promise<void>((resolve) => {
+        const start = (directory: string, work: Promise<void>) => {
+          active++;
+          void work.catch((exc) => fail(directory, exc)).finally(() => {
+            active--;
+            pump();
+          });
+        };
+        let paused = false;
         const pump = () => {
-          if (!queue.length && !active) queue.push(...links.splice(0).reverse());
-          while (active < SCAN_CONCURRENCY && queue.length && !cancelled()) {
-            const item = queue.pop()!;
-            active++;
-            const found = skills.length;
-            void visit(item, queue, links).catch((exc) => fail(item.directory, exc)).finally(() => {
-              active--;
-              if (progress && skills.length !== found) progress(skills);
-              pump();
-            });
+          if (paused) return;
+          const until = performance.now() + SCAN_SLICE;
+          // Breadth-first traversal reaches skills in other branches before spending
+          // the whole scan on one deep, unrelated directory tree.
+          for (let steps = 1; active < SCAN_CONCURRENCY && !cancelled(); steps++) {
+            if (steps % 64 === 0 && performance.now() > until) {
+              paused = true;
+              setImmediate(() => {
+                paused = false;
+                pump();
+              });
+              return;
+            }
+            if (nextLink < following.length) {
+              const link = following[nextLink++];
+              if (!seen(link)) start(link.directory, followLink(link, queue));
+            } else if (next < queue.length) {
+              const folder = queue[next++];
+              if (!claim(folder.real)) continue;
+              if (!reuse(folder, queue, links)) start(folder.directory, read(folder, queue, links));
+              else if (found.skills[folder.folder]) start(folder.directory, addSkill(folder.directory));
+            } else {
+              if (active || !links.length) break;
+              [following, links, nextLink] = [links, [], 0];
+              queue.length = next = 0;
+            }
           }
           if (active === 0) resolve();
         };
@@ -306,7 +493,98 @@ export async function discover(
       if ((exc as NodeJS.ErrnoException).code !== "ENOENT") fail(root, exc);
     }
   }
-  return [skills.sort(byNameThenPath), errors];
+  if (reads >= saveAfter && !cancelled()) void found.save(cacheFile, config.excludes, roots);
+  return [copyGroups(skills.sort(byNameThenPath), Object.values(config.targets).map(absolute)), errors];
+}
+
+/**
+ * List each skill name once, with the other folders that have it as copies, such as installs for several agents.
+ * The entry's folder is a valid one that isn't an agent's copy when there is one. `skills` must be sorted by name.
+ */
+function copyGroups(skills: Skill[], targets: string[]): SkillGroup[] {
+  const agentFolders = [...new Set([...targets, ...Object.values(AGENTS).flat()])];
+  const isAgentCopy = (skill: Skill) => {
+    const parent = path.dirname(skill.directory);
+    return agentFolders.some((folder) => parent === folder || parent.endsWith(path.sep + folder));
+  };
+  const groups: SkillGroup[] = [];
+  for (let start = 0; start < skills.length;) {
+    let end = start;
+    while (end < skills.length && skills[end].name === skills[start].name) end++;
+    // A stable sort keeps path order within each kind of folder.
+    const [first, ...rest] = skills.slice(start, end)
+      .sort((a, b) => Number(!!a.error) - Number(!!b.error) || Number(isAgentCopy(a)) - Number(isAgentCopy(b)));
+    groups.push([first, rest]);
+    start = end;
+  }
+  return groups;
+}
+
+export function mergeCopies(skills: Skill[], targets: string[]): Skill[] {
+  return copyGroups(skills, targets).map(([first, rest]) => ({ ...first, copies: rest.map((copy) =>
+    ({ ...copy, identical: copy.text === first.text && sameContents(first.directory, copy.directory) })) }));
+}
+
+export async function compareGroups(groups: SkillGroup[], cancelled: () => boolean = () => false): Promise<Skill[]> {
+  const merged = groups.map(([first, rest]) => ({ ...first, copies: rest.map((copy) => ({ ...copy, identical: false })) }));
+  // Compare up to three copies with the same source per batch, four batches at once, four files at a time.
+  const batches: { source: Skill; copies: Copy[] }[] = [];
+  for (const source of merged) {
+    if (!source.copies.length) continue;
+    const candidates = source.copies.filter((copy) => copy.text === source.text);
+    for (let i = 0; i < candidates.length; i += 3) {
+      batches.push({ source, copies: candidates.slice(i, i + 3) });
+    }
+  }
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, batches.length) }, async () => {
+    while (next < batches.length && !cancelled()) {
+      const { source, copies } = batches[next++];
+      await compareCopies(source, copies, cancelled);
+    }
+  }));
+  return merged;
+}
+
+/** File names relative to the skill. Links count as files and are never walked as directories. */
+async function fileList(dir: string, cancelled: () => boolean): Promise<string[] | null> {
+  const files: string[] = [];
+  const pending = [""];
+  while (pending.length) {
+    if (cancelled()) return null;
+    const folder = pending.pop()!;
+    const entries = await fsp.readdir(path.join(dir, folder), { withFileTypes: true });
+    for (const entry of entries) {
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) pending.push(file);
+      else files.push(file);
+    }
+  }
+  return files.sort();
+}
+
+/** Compare bytes even for SKILL.md, since different bytes can decode to the same text. */
+async function compareCopies(source: Skill, copies: Copy[], cancelled: () => boolean) {
+  const [files, ...others] = await Promise.all([source, ...copies].map((skill) =>
+    fileList(skill.directory, cancelled).catch(() => null)));
+  if (!files) return;
+  let matching = copies.filter((_, i) => {
+    const list = others[i];
+    return list && list.length === files.length && list.every((file, j) => file === files[j]);
+  });
+  let next = 0;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (next < files.length && matching.length && !cancelled()) {
+      const file = files[next++];
+      const checked = matching;
+      const [original, ...contents] = await Promise.all([source, ...checked].map((skill) =>
+        readFile(path.join(skill.directory, file)).catch(() => null)));
+      const differs = new Set(checked.filter((_, i) => !original || !contents[i]?.equals(original)));
+      if (differs.size) matching = matching.filter((copy) => !differs.has(copy));
+    }
+  }));
+  if (cancelled()) return;
+  for (const copy of matching) copy.identical = true;
 }
 
 export function targetPaths(config: Config, project = ""): Record<string, string> {
@@ -342,7 +620,23 @@ export function installedNames(targets: Record<string, string>): Set<string> {
   return names;
 }
 
-/** Move like shutil.move: rename, falling back to copy and delete across devices. */
+/** Whether two paths are the same folder, or folders holding the same files with the same contents. */
+export function sameContents(a: string, b: string): boolean {
+  try {
+    const [x, y] = [fs.realpathSync(a), fs.realpathSync(b)];
+    if (x === y) return true;
+    const files = (dir: string) => fs.readdirSync(dir, { recursive: true, encoding: "utf-8" })
+      .filter((file) => !fs.lstatSync(path.join(dir, file)).isDirectory()).sort();
+    const [left, right] = [files(x), files(y)];
+    return left.length === right.length && left.every((file, i) => file === right[i]
+      && fs.readFileSync(path.join(x, file)).equals(fs.readFileSync(path.join(y, file))));
+  } catch {
+    // A broken link or unreadable file can't be shown to match.
+    return false;
+  }
+}
+
+/** Rename, or copy and then delete when the destination is on another device. */
 export function move(source: string, destination: string): void {
   try {
     fs.renameSync(source, destination);
@@ -397,19 +691,21 @@ export class Store {
     atomicWrite(file, text);
   }
 
+  /** Throw the error `trash` would throw, without moving anything. */
+  checkTrash(target: string): void {
+    target = absolute(target);
+    if (isSymlink(target)) return;
+    if (!isFile(path.join(target, "SKILL.md"))) throw new Error("Refusing to remove a directory without SKILL.md");
+    const [resolved, trash] = [resolveLoose(target), resolveLoose(path.join(this.config.home, "trash"))];
+    if (resolved === trash || isInside(trash, resolved)) {
+      throw new Error("Cannot move the app's own storage or an ancestor into its trash");
+    }
+  }
+
   trash(target: string): string {
+    this.checkTrash(target);
     target = absolute(target); // Do not resolve links: remove the link, not its source.
-    const link = isSymlink(target);
-    if (!link && !isFile(path.join(target, "SKILL.md"))) {
-      throw new Error("Refusing to remove a directory without SKILL.md");
-    }
     const trash = path.join(this.config.home, "trash");
-    if (!link) {
-      const [resolved, trashResolved] = [resolveLoose(target), resolveLoose(trash)];
-      if (resolved === trashResolved || isInside(trashResolved, resolved)) {
-        throw new Error("Cannot move the app's own storage or an ancestor into its trash");
-      }
-    }
     fs.mkdirSync(trash, { recursive: true });
     const entry = path.join(trash, timestamp() + "-" + randomBytes(4).toString("hex"));
     fs.mkdirSync(entry);
@@ -447,37 +743,43 @@ export class Store {
     return original;
   }
 
-  install(skill: Skill, root: string, mode: string): string {
+  /** Throw the error `install` would throw, without writing anything. Returns the destination. */
+  checkInstall(skill: Skill, root: string, mode: InstallMode): string {
     const { name } = metadata(fs.readFileSync(skillFile(skill), "utf-8"));
     const source = fs.realpathSync(skill.directory);
     root = resolveLoose(root);
     const dest = path.join(root, name);
     if (lexists(dest)) throw new Error(`Already exists: ${dest}. Remove it first or choose another target.`);
     if (root === source || isInside(root, source)) throw new Error("Cannot install a skill inside itself");
+    // Do not follow embedded links into arbitrary directories or cycles.
+    if (mode === "copy" && fs.readdirSync(source, { recursive: true, withFileTypes: true }).some((e) => e.isSymbolicLink())) {
+      throw new Error("This skill contains symlinks. Use link mode instead.");
+    }
+    return dest;
+  }
+
+  install(skill: Skill, root: string, mode: InstallMode): string {
+    const dest = this.checkInstall(skill, root, mode);
+    const source = fs.realpathSync(skill.directory);
+    root = path.dirname(dest);
     fs.mkdirSync(root, { recursive: true });
     if (mode === "link") {
       fs.symlinkSync(source, dest, "dir");
-    } else if (mode === "copy") {
-      // Do not follow embedded links into arbitrary directories or cycles.
-      for (const entry of fs.readdirSync(source, { recursive: true, withFileTypes: true })) {
-        if (entry.isSymbolicLink()) throw new Error("This skill contains symlinks. Use link mode instead.");
-      }
-      const staging = fs.mkdtempSync(path.join(root, ".tui-skills-"));
+      return dest;
+    }
+    const staging = fs.mkdtempSync(path.join(root, ".tui-skills-"));
+    try {
+      fs.cpSync(source, path.join(staging, "skill"), { recursive: true, preserveTimestamps: true });
+      // mkdir reserves the name without overwriting a racing installation.
+      fs.mkdirSync(dest);
       try {
-        fs.cpSync(source, path.join(staging, "skill"), { recursive: true, preserveTimestamps: true });
-        // mkdir reserves the name without overwriting a racing installation.
-        fs.mkdirSync(dest);
-        try {
-          fs.renameSync(path.join(staging, "skill"), dest);
-        } catch (exc) {
-          fs.rmdirSync(dest);
-          throw exc;
-        }
-      } finally {
-        fs.rmSync(staging, { recursive: true, force: true });
+        fs.renameSync(path.join(staging, "skill"), dest);
+      } catch (exc) {
+        fs.rmdirSync(dest);
+        throw exc;
       }
-    } else {
-      throw new Error("Mode must be copy or link");
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
     }
     return dest;
   }

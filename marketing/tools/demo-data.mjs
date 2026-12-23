@@ -217,8 +217,8 @@ description: Summarize a transcript into decisions and action items.
 const LINKS = [
   [".agents/skills/pr-review", `${LIBRARY}/pr-review`],
   [".claude/skills/pr-review", `${LIBRARY}/pr-review`],
-  [".pi/agent/skills/deslop", ".claude/skills/deslop"],
-  [".pi/agent/skills/unslop", ".claude/skills/unslop"],
+  [".agents/skills/deslop", ".claude/skills/deslop"],
+  [".agents/skills/unslop", ".claude/skills/unslop"],
 ];
 
 export const SKILL_COUNT = SKILLS.length + 1;

@@ -17,11 +17,11 @@ export type Filter = Record<Facet, string>;
 export const NO_FILTER: Filter = { folder: "", status: "", tag: "" };
 const FACETS: Facet[] = ["folder", "status", "tag"];
 export const STATUSES: [value: string, label: string][] = [
-  ["not-installed", "Not installed"], ["installed", "Installed"], ["invalid", "Invalid"], ["duplicate", "Duplicate name"],
+  ["not-installed", "Not installed"], ["installed", "Installed"], ["invalid", "Invalid"], ["differs", "Copies differ"],
 ];
 
 /** A skill's values for each facet, with its folders listed from the top level down. */
-export type Facts = Record<Facet, string[]> & { directory: string; text: string };
+export type Facts = Record<Facet, string[]> & { directories: string[]; text: string };
 
 export interface Facets {
   roots: Folder[];
@@ -33,8 +33,22 @@ export interface Facets {
 /** Skill counts by facet value. The empty value counts every skill the other facets allow. */
 export type Counts = Record<Facet, Map<string, number>>;
 
+/** Every folder holding the skill: its own, then its copies'. */
+export const locations = (skill: Skill) => [skill.directory, ...skill.copies.map((copy) => copy.directory)];
+
+/** What a search matches: the name, description, and paths, in lowercase. */
+export const searchText = (skill: Skill, copies: Skill[] = skill.copies) =>
+  [skill.name, skill.description, skill.directory, ...copies.map((copy) => copy.directory)].join(" ").toLowerCase();
+
 const within = (directory: string, folder: string) =>
   directory.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep);
+
+/**
+ * The folder to remove when the list is filtered to `folder`: the skill's own folder when it is inside,
+ * else its first copy there. A folder filter can list a skill for a copy alone.
+ */
+export const locationIn = (skill: Skill, folder: string) =>
+  (folder && locations(skill).find((directory) => within(directory, folder))) || skill.directory;
 
 /**
  * Arrange the folders that hold skills into a tree. A folder that only leads to one other
@@ -72,17 +86,19 @@ export function folderTree(directories: string[]): Pick<Facets, "roots" | "folde
 
 /** Everything the filters need from the skill list. `installed` holds the names found in agent targets. */
 export function skillFacets(skills: Skill[], installed: Set<string>): Facets {
-  const { roots, folders } = folderTree(skills.map((s) => s.directory));
-  const copies = new Map<string, number>();
-  for (const { name } of skills) copies.set(name, (copies.get(name) ?? 0) + 1);
+  const { roots, folders } = folderTree(skills.flatMap(locations));
   const facts = skills.map((skill): Facts => {
-    const folder: string[] = [];
-    for (let f = folders.get(path.dirname(skill.directory)); f; f = f.parent) folder.unshift(f.path);
+    // A skill is in every folder that holds a copy of it.
+    const folder = new Set<string>();
+    for (const directory of locations(skill)) {
+      const chain: string[] = [];
+      for (let f = folders.get(path.dirname(directory)); f; f = f.parent) chain.unshift(f.path);
+      chain.forEach((f) => folder.add(f));
+    }
     const status = [installed.has(skill.name) ? "installed" : "not-installed"];
     if (skill.error) status.push("invalid");
-    if (copies.get(skill.name)! > 1) status.push("duplicate");
-    return { directory: skill.directory, text: `${skill.name} ${skill.description} ${skill.directory}`.toLowerCase(),
-      folder, status, tag: skill.tags };
+    if (skill.copies.some((copy) => !copy.identical)) status.push("differs");
+    return { directories: locations(skill), text: searchText(skill), folder: [...folder], status, tag: skill.tags };
   });
   return { roots, folders, facts };
 }
@@ -92,16 +108,22 @@ export function passes(facts: Facts, filter: Filter, query: string, ignore?: Fac
   if (query && !facts.text.includes(query)) return false;
   // Folders match by path, so the filter keeps working after a rescan reshapes the tree.
   return FACETS.every((facet) => facet === ignore || !filter[facet]
-    || (facet === "folder" ? within(facts.directory, filter.folder) : facts[facet].includes(filter[facet])));
+    || (facet === "folder" ? facts.directories.some((d) => within(d, filter.folder)) : facts[facet].includes(filter[facet])));
 }
 
 /** Each facet is counted under the search and the other facets' filters, so counts show what selecting a value would list. */
 export function countFacets(facts: Facts[], filter: Filter, query: string): Counts {
   const counts: Counts = { folder: new Map(), status: new Map(), tag: new Map() };
   for (const f of facts) {
+    if (query && !f.text.includes(query)) continue;
+    const folder = !filter.folder || f.directories.some((d) => within(d, filter.folder));
+    const status = !filter.status || f.status.includes(filter.status);
+    const tag = !filter.tag || f.tag.includes(filter.tag);
     for (const facet of FACETS) {
-      if (!passes(f, filter, query, facet)) continue;
-      for (const value of ["", ...f[facet]]) counts[facet].set(value, (counts[facet].get(value) ?? 0) + 1);
+      if ((facet !== "folder" && !folder) || (facet !== "status" && !status) || (facet !== "tag" && !tag)) continue;
+      const map = counts[facet];
+      map.set("", (map.get("") ?? 0) + 1);
+      for (const value of f[facet]) map.set(value, (map.get(value) ?? 0) + 1);
     }
   }
   return counts;

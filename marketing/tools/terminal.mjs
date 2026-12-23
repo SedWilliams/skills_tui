@@ -111,7 +111,12 @@ export function toSvg(grid, theme, { font = 15, cell = 9, line = 19, ascent = 1.
   const baseline = (line - (ascent + descent) * font) / 2 + ascent * font;
   const color = (index, fallback) => (index === null ? fallback : theme.ansi[index]);
   const rects = [], texts = [], paths = new Map(), dots = [];
-  const stroke = (fill, d) => paths.set(fill, (paths.get(fill) ?? "") + d);
+  // Faint lowers opacity, as a terminal draws it. Box lines and dots take it too.
+  const faint = (dim) => (dim ? ` opacity="0.5"` : "");
+  const stroke = (fill, dim, d) => {
+    const key = `${fill}${faint(dim)}`;
+    paths.set(key, { fill, dim, d: (paths.get(key)?.d ?? "") + d });
+  };
 
   grid.forEach((cells, r) => {
     const y = r * line;
@@ -121,7 +126,7 @@ export function toSvg(grid, theme, { font = 15, cell = 9, line = 19, ascent = 1.
       const attrs = [`x="${run.x}"`, `y="${(y + baseline).toFixed(2)}"`, `fill="${run.fill}"`];
       if (run.bold) attrs.push(`font-weight="700"`);
       if (run.italic) attrs.push(`font-style="italic"`);
-      if (run.dim) attrs.push(`opacity="0.5"`);
+      if (run.dim) attrs.push(faint(true).trim());
       if (run.underline) attrs.push(`text-decoration="underline"`);
       // No-break spaces keep column alignment; browsers ignore xml:space in inline SVG.
       texts.push(`<text ${attrs.join(" ")}>${escape(run.text).replaceAll(" ", " ")}</text>`);
@@ -139,8 +144,8 @@ export function toSvg(grid, theme, { font = 15, cell = 9, line = 19, ascent = 1.
       const box = boxPath(c.ch, x, y, cell, line);
       if (box || c.ch === "●" || c.ch === "○") {
         flush();
-        if (box) stroke(fg, box);
-        else dots.push(`<circle cx="${x + cell / 2}" cy="${y + line / 2}" r="${(cell * 0.34).toFixed(2)}" `
+        if (box) stroke(fg, c.dim, box);
+        else dots.push(`<circle cx="${x + cell / 2}" cy="${y + line / 2}" r="${(cell * 0.34).toFixed(2)}"${faint(c.dim)} `
           + (c.ch === "●" ? `fill="${fg}"/>` : `fill="none" stroke="${fg}" stroke-width="1.2"/>`));
         return;
       }
@@ -155,6 +160,7 @@ export function toSvg(grid, theme, { font = 15, cell = 9, line = 19, ascent = 1.
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" `
     + `class="term" font-size="${font}" xml:space="preserve">`
     + rects.map((b) => `<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${line}" fill="${b.fill}"/>`).join("")
-    + [...paths].map(([fill, d]) => `<path d="${d}" stroke="${fill}" stroke-width="1" fill="none"/>`).join("")
+    + [...paths.values()].map(({ fill, dim, d }) =>
+      `<path d="${d}" stroke="${fill}" stroke-width="1" fill="none"${faint(dim)}/>`).join("")
     + dots.join("") + texts.join("") + "</svg>";
 }

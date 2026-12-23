@@ -16,8 +16,12 @@ npm test
 ```sh
 npm test           # the suite must be green
 npm run typecheck  # tsc with no output
-npm run build      # compiles src/ to dist/
+npm run build      # compiles src/ to dist/ and bundles the app
 ```
+
+Style text with the roles in `src/type.ts` (`TYPE.heading`, `TYPE.secondary`, and the rest), not with `bold` or a color directly. The roles follow Claude Desktop's type system. Bold is for headings only, and the accent marks focus and selection.
+
+The bundle in `dist/cli.js` and `dist/chunks/` makes the app start faster. It also swaps a few functions in Ink and its text packages for faster ones. `rolldown.config.ts` lists every swap. If a package update breaks an edit, the build stops and names the file to check. `src/fast/fast.test.ts` compares the modules in `src/fast/` with the packages they replace.
 
 If your change alters a screen, regenerate the README images and commit them with it:
 
@@ -32,6 +36,8 @@ This needs Node 22, Google Chrome, and Python 3 on macOS or Linux. Set `CHROME=/
 | | |
 |---|---|
 | `src/*.ts`, `src/*.tsx` | the app and its vitest tests |
+| `src/fast/` | faster versions of text functions that Ink calls for every frame |
+| `rolldown.config.ts` | how the build bundles the app and which package code it swaps |
 | `marketing/tools/` | asset capture for the README, not part of the app |
 | `docs/assets/` | the images the README shows, written by `npm run assets` |
 
